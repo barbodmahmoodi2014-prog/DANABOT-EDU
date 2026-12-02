@@ -8,7 +8,7 @@ from groq import Groq
 # Put BOT_TOKEN and GROQ_API_KEY in FadeHost environment variables.
 # Never paste secret keys into this file or commit them to GitHub.
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY_2")
 
 if not BOT_TOKEN:
     raise RuntimeError("Missing BOT_TOKEN environment variable")
