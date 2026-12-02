@@ -5,22 +5,27 @@ from telebot import TeleBot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 from groq import Groq
 
-# Put BOT_TOKEN and GROQ_API_KEY in FadeHost environment variables.
-# Never paste secret keys into this file or commit them to GitHub.
+# Secrets must be added in FadeHost Environment, never in this file.
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY_2")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY_2") or os.getenv("GROQ_API_KEY")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+DB_PATH = os.getenv("DB_PATH", "danabot_edu.sqlite3")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
+logger = logging.getLogger("danabot_edu")
 
 if not BOT_TOKEN:
     raise RuntimeError("Missing BOT_TOKEN environment variable")
 if not GROQ_API_KEY:
-    raise RuntimeError("Missing GROQ_API_KEY environment variable")
+    raise RuntimeError(
+        "Missing Groq API key. Set GROQ_API_KEY_2 in FadeHost Environment."
+    )
 
-logging.basicConfig(level=logging.INFO)
 bot = TeleBot(BOT_TOKEN)
-groq = Groq(api_key=GROQ_API_KEY)
-DB_PATH = os.getenv("DB_PATH", "danabot_edu.sqlite3")
-
-# Short-lived conversation state. Long-term profile data is stored in SQLite.
+groq_client = Groq(api_key=GROQ_API_KEY, timeout=45.0, max_retries=1)
 sessions = {}
 
 
@@ -49,7 +54,7 @@ def save_user(user_id, **values):
         "language", "role", "grade", "school", "subject",
         "teaching_grades", "teacher_subject", "display_name", "interests"
     }
-    values = {key: value for key, value in values.items() if key in allowed}
+    values = {k: v for k, v in values.items() if k in allowed}
     if not values:
         return
     con = connect_db()
@@ -86,14 +91,13 @@ def keyboard(rows):
 
 
 def put_screen(chat_id, text, reply_markup=None, message_id=None):
-    """Edit the current bot message; send a new one only if editing fails."""
     if message_id:
         try:
             return bot.edit_message_text(
                 text, chat_id, message_id, reply_markup=reply_markup
             )
         except Exception:
-            pass
+            logger.debug("Could not edit the previous bot message; sending a new one.")
     return bot.send_message(chat_id, text, reply_markup=reply_markup)
 
 
@@ -109,15 +113,15 @@ def set_step(user_id, step, **values):
 
 
 def language_of(user_id):
-    return sessions.get(user_id, {}).get("language") or get_user(user_id).get("language") or "fa"
+    return (
+        sessions.get(user_id, {}).get("language")
+        or get_user(user_id).get("language")
+        or "fa"
+    )
 
 
 def is_fa(user_id):
     return language_of(user_id) == "fa"
-
-
-def t(user_id, fa, en):
-    return fa if is_fa(user_id) else en
 
 
 def show_connecting(chat_id, message_id, fa=True):
@@ -148,9 +152,9 @@ def start(message):
     sessions[user_id] = {"step": "language"}
     sent = bot.send_message(
         message.chat.id,
-        "به <b>DANABOT EDU</b> خوش آمدید!\nزبان خود را انتخاب کنید:"
-        if True else "Welcome to <b>DANABOT EDU</b>!\nChoose your language:",
-        reply_markup=keyboard([[("فارسی", "lang_fa"), ("English", "lang_en")]])
+        "به <b>DANABOT EDU</b> خوش آمدید!\nزبان خود را انتخاب کنید:",
+        reply_markup=keyboard([[("فارسی", "lang_fa"), ("English", "lang_en")]]),
+        parse_mode="HTML"
     )
     screen_id(user_id, sent.message_id)
 
@@ -261,8 +265,8 @@ def callbacks(call):
 @bot.message_handler(content_types=["text"])
 def handle_text(message):
     user_id = message.from_user.id
-    text = (message.text or "").strip()
-    if not text or text.startswith("/"):
+    question = (message.text or "").strip()
+    if not question or question.startswith("/"):
         return
 
     session = sessions.get(user_id)
@@ -270,7 +274,8 @@ def handle_text(message):
     if not session:
         bot.send_message(
             message.chat.id,
-            "برای شروع /start را بزنید." if profile.get("language", "fa") == "fa"
+            "برای شروع /start را بزنید."
+            if profile.get("language", "fa") == "fa"
             else "Send /start to begin."
         )
         return
@@ -282,7 +287,7 @@ def handle_text(message):
     if step == "school":
         save_user(
             user_id,
-            school=text,
+            school=question,
             display_name=message.from_user.first_name or ""
         )
         set_step(user_id, "student_subject")
@@ -290,13 +295,12 @@ def handle_text(message):
             message.chat.id,
             "مدرسه ثبت شد. حالا درس موردنظرت را انتخاب کن:"
             if fa else "School saved. Now choose a subject:",
-            subject_keyboard(fa),
-            message_id
+            subject_keyboard(fa), message_id
         )
         return
 
     if step == "teacher_grades":
-        save_user(user_id, teaching_grades=text)
+        save_user(user_id, teaching_grades=question)
         set_step(user_id, "teacher_subject")
         put_screen(
             message.chat.id,
@@ -309,7 +313,7 @@ def handle_text(message):
     if step == "teacher_subject":
         save_user(
             user_id,
-            teacher_subject=text,
+            teacher_subject=question,
             display_name=message.from_user.first_name or ""
         )
         set_step(user_id, "teacher_ready")
@@ -330,25 +334,31 @@ def handle_text(message):
         try:
             profile = get_user(user_id)
             if profile.get("role") == "student":
-                role_info = f"Student, grade {profile.get('grade', 'unknown')}, school {profile.get('school', 'unknown')}"
+                role_info = (
+                    f"Student, grade {profile.get('grade', 'unknown')}, "
+                    f"school {profile.get('school', 'unknown')}"
+                )
                 subject = profile.get("subject") or "General"
             else:
-                role_info = f"Teacher, teaches grades {profile.get('teaching_grades', 'unknown')}"
+                role_info = (
+                    f"Teacher, teaches grades "
+                    f"{profile.get('teaching_grades', 'unknown')}"
+                )
                 subject = profile.get("teacher_subject") or "General"
 
             system_prompt = (
                 "You are DANABOT EDU, a careful educational assistant. "
                 "Answer in the same language as the user. Be clear, concise, "
                 "age-appropriate for the stated grade, and explain step by step "
-                "when useful. Do not invent facts. If uncertain, say so. "
-                "Avoid hashtags and unnecessary decoration."
+                "when useful. Do not invent facts. If uncertain, say so."
             )
             user_prompt = (
                 f"User profile: {role_info}. Subject: {subject}.\n"
-                f"User question: {text}"
+                f"User question: {question}"
             )
-            result = groq.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+
+            result = groq_client.chat.completions.create(
+                model=GROQ_MODEL,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
@@ -356,21 +366,34 @@ def handle_text(message):
                 temperature=0.4,
                 max_tokens=900
             )
-            answer = result.choices[0].message.content.strip()
-            put_screen(message.chat.id, answer, message_id=message_id)
-            set_step(user_id, "question" if profile.get("role") == "student" else "teacher_ready")
-        except Exception:
-            put_screen(
-                message.chat.id,
-                "فعلاً در پاسخ‌گویی مشکلی پیش آمد. کمی بعد دوباره تلاش کن."
-                if fa else "Something went wrong while answering. Please try again later.",
-                message_id=message_id
+            answer = result.choices[0].message.content
+            if not answer:
+                raise RuntimeError("Groq returned an empty answer.")
+
+            put_screen(message.chat.id, answer.strip(), message_id=message_id)
+            set_step(
+                user_id,
+                "question" if profile.get("role") == "student" else "teacher_ready"
             )
+
+        except Exception as exc:
+            # This prints the real error and traceback in FadeHost Console.
+            logger.exception(
+                "AI request failed. Exception type: %s",
+                type(exc).__name__
+            )
+            error_text = (
+                "ارتباط با هوش مصنوعی ناموفق بود. لطفاً چند دقیقه بعد دوباره تلاش کن."
+                if fa else
+                "The AI request failed. Please try again in a few minutes."
+            )
+            put_screen(message.chat.id, error_text, message_id=message_id)
         return
 
     put_screen(
         message.chat.id,
-        "برای شروع دوباره /start را بزنید." if fa else "Send /start to begin.",
+        "برای شروع دوباره /start را بزنید."
+        if fa else "Send /start to begin.",
         message_id=message_id
     )
 
@@ -378,6 +401,5 @@ def handle_text(message):
 if __name__ == "__main__":
     con = connect_db()
     con.close()
-    logging.info("DANABOT EDU is starting...")
+    logger.info("DANABOT EDU is starting. Model: %s", GROQ_MODEL)
     bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
-
